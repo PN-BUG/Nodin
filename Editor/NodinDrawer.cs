@@ -19,10 +19,17 @@ namespace Nodin.Editor
     /// 反射式自动绘制器 —— 通过 Attribute 元数据驱动 Inspector 绘制。
     /// 支持 FoldoutGroup 分组折叠 / ShowIf 条件显示 / EnableIf 条件启用 /
     ///       Button 按钮调用 / LabelText 自定义标签 / InfoBox 信息提示 /
-    ///       ReadOnly 只读 / MultiLineProperty 多行文本 / FolderPath 文件夹选择
+    ///       ReadOnly 只读 / MultiLineProperty 多行文本 / FolderPath 文件夹选择 /
+    ///       EnumToggleButtons 普通枚举互斥按钮，保留原有枚举值及字段写回流程 /
+    ///       可选的列表默认展开设置，沿用手动折叠并独立保存该模式的编辑状态
     /// </summary>
     public class NodinDrawer
     {
+        // Unity 工具栏使用此索引表示当前没有唯一选中项，例如多个目标的枚举值不同。
+        private const int INVALID_ENUM_SELECTION_INDEX = -1;
+        // 默认展开模式独立保存折叠记录，避免覆盖普通 Inspector 的既有展开偏好。
+        private const string EXPANDED_LISTS_FOLDOUT_PREFS_PREFIX = "Nodin.ExpandedLists.Foldout.";
+
         private readonly object _target;
         /// <summary>当前绘制目标对象，供外部缓存判断目标是否已更换。</summary>
         public object Target => _target;
@@ -39,6 +46,8 @@ namespace Nodin.Editor
         private readonly Dictionary<string, List<string>> _subGroupMap;
 
         private readonly Dictionary<string, bool> _foldoutStates = new();
+        // 只影响没有保存折叠记录的列表与复杂条目；用户手动选择仍优先。
+        private readonly bool _expandListsByDefault;
 
         // ── ToggleGroup 状态 ──
         private readonly Dictionary<string, bool> _toggleGroupStates = new();
@@ -91,13 +100,20 @@ namespace Nodin.Editor
         private readonly Dictionary<string, SerializedProperty> _serializedPropertyCache = new();
         private readonly HashSet<string> _missingSerializedProperties = new();
 
+        /// <summary>缓存目标的绘制元数据；列表默认展开由调用方按编辑界面需要明确启用。</summary>
+        /// <param name="target">需要直接编辑的已有目标对象。</param>
+        /// <param name="undoTarget">承载目标数据的 Unity 对象，用于撤销及折叠状态归属。</param>
+        /// <param name="serializedObject">已有的 Unity 序列化入口；未传入时沿用原有初始化方式。</param>
+        /// <param name="expandListsByDefault">是否让尚无折叠记录的列表及复杂条目展开；默认关闭以保持现有调用行为。</param>
         public NodinDrawer(
             object target,
             UnityEngine.Object undoTarget = null,
-            SerializedObject serializedObject = null)
+            SerializedObject serializedObject = null,
+            bool expandListsByDefault = false)
         {
             _target = target;
             _undoTarget = undoTarget ?? (target as UnityEngine.Object);
+            _expandListsByDefault = expandListsByDefault;
             _type = target.GetType();
             _serializedObject = serializedObject;
             if (_serializedObject == null && target is UnityEngine.Object unityObject)
@@ -748,16 +764,27 @@ namespace Nodin.Editor
             EditorPrefs.SetBool(GetFoldoutPrefsKey(foldoutKey), value);
         }
 
+        /// <summary>按目标与绘制模式生成折叠记录键，保留普通 Inspector 的原记录。</summary>
+        /// <param name="foldoutKey">当前分组、列表或列表条目的局部标识。</param>
+        /// <returns>可供当前绘制模式独立读取和保存的 EditorPrefs 键。</returns>
         private string GetFoldoutPrefsKey(string foldoutKey)
         {
             string targetKey = _undoTarget != null
                 ? GlobalObjectId.GetGlobalObjectIdSlow(_undoTarget).ToString()
                 : _type.AssemblyQualifiedName;
+            // 1. 新模式从自己的记录读取；已有的普通 Inspector 收起记录不会改变首次展示。
+            if (_expandListsByDefault)
+                return $"{EXPANDED_LISTS_FOLDOUT_PREFS_PREFIX}{targetKey}.{foldoutKey}";
             return $"Nodin.Foldout.{targetKey}.{foldoutKey}";
         }
 
+        /// <summary>通过 Unity 序列化属性绘制普通字段；带按钮标记的普通枚举保留原生属性提交与覆盖记录。</summary>
+        /// <param name="fm">当前字段元数据，提供序列化字段、标签及按钮绘制标记。</param>
+        /// <param name="label">当前字段已经解析的 Inspector 显示名称。</param>
+        /// <returns>字段可以通过序列化属性完成绘制时返回 true；其他类型继续使用既有反射绘制。</returns>
         private bool TryDrawSerializedField(FieldMeta fm, string label)
         {
+            // 1. 专用控件与复杂容器继续使用既有路径，不为了按钮改动其他字段的绘制方式。
             if (!CanDrawWithSerializedProperty(fm))
                 return false;
 
@@ -768,7 +795,28 @@ namespace Nodin.Editor
             _cachedLabel.text = label;
             _cachedLabel.tooltip = fm.PropertyTooltip?.Tooltip ?? string.Empty;
             EditorGUI.BeginChangeCheck();
-            EditorGUILayout.PropertyField(property, fm.HideLabel != null ? GUIContent.none : _cachedLabel, false);
+            if (fm.EnumToggleButtons != null && property.propertyType == SerializedPropertyType.Enum
+                && !fm.FieldType.IsDefined(typeof(FlagsAttribute), false))
+            {
+                // 2. 普通枚举按 Unity 提供的显示索引绘制，混合值保留未选中状态，等待用户明确选择。
+                Rect controlRect = EditorGUILayout.GetControlRect();
+                GUIContent propertyLabel = EditorGUI.BeginProperty(controlRect,
+                    fm.HideLabel != null ? GUIContent.none : _cachedLabel, property);
+                fm.EnumButtonLabels ??= property.enumDisplayNames;
+                int selectedIndex = property.hasMultipleDifferentValues
+                    ? INVALID_ENUM_SELECTION_INDEX : property.enumValueIndex;
+                int nextIndex = DrawEnumToggleButtons(controlRect, propertyLabel, selectedIndex,
+                    fm.EnumButtonLabels, fm.HideLabel != null);
+                if (nextIndex >= 0 && nextIndex != selectedIndex)
+                    property.enumValueIndex = nextIndex;
+                EditorGUI.EndProperty();
+            }
+            else
+            {
+                EditorGUILayout.PropertyField(property, fm.HideLabel != null ? GUIContent.none : _cachedLabel, false);
+            }
+
+            // 3. 继续由序列化管线提交修改并触发现有回调，保留 Undo 与 Prefab 属性覆盖能力。
             if (EditorGUI.EndChangeCheck())
             {
                 _serializedObject.ApplyModifiedProperties();
@@ -1121,6 +1169,12 @@ namespace Nodin.Editor
             }
         }
 
+        /// <summary>按字段类型绘制反射路径的值，列表条目中的普通枚举可使用显式标记的互斥按钮。</summary>
+        /// <param name="label">已经解析的字段显示名称。</param>
+        /// <param name="value">当前字段值，按钮未发生选择变化时保持原值。</param>
+        /// <param name="type">字段的实际声明类型。</param>
+        /// <param name="fm">提供标签、专用绘制标记及枚举选项缓存的字段元数据。</param>
+        /// <returns>本次控件返回的字段值，由上层既有流程记录撤销、写回并调用变更回调。</returns>
         private object DrawFieldByType(string label, object value, Type type, FieldMeta fm)
         {
             var hideLabel = fm.HideLabel != null;
@@ -1193,6 +1247,22 @@ namespace Nodin.Editor
             if (type.IsEnum)
             {
                 var enumValue = (Enum)value;
+                if (fm.EnumToggleButtons != null && !type.IsDefined(typeof(FlagsAttribute), false))
+                {
+                    // 1. 嵌套对象没有自己的 SerializedObject，按实际枚举值建立按钮索引，兼容负数或不连续值。
+                    fm.EnumButtonValues ??= Enum.GetValues(type);
+                    fm.EnumButtonLabels ??= Enum.GetNames(type).Select(ObjectNames.NicifyVariableName).ToArray();
+                    int selectedIndex = Array.IndexOf(fm.EnumButtonValues, enumValue);
+                    Rect controlRect = EditorGUILayout.GetControlRect();
+                    int nextIndex = DrawEnumToggleButtons(controlRect, _cachedLabel, selectedIndex,
+                        fm.EnumButtonLabels, hideLabel);
+
+                    // 2. 只在用户明确选择后返回对应枚举值，无有效选择时保留原值，不自动修正已有配置。
+                    return nextIndex >= 0 && nextIndex != selectedIndex
+                        ? fm.EnumButtonValues.GetValue(nextIndex) : value;
+                }
+
+                // 3. 未标记普通枚举与位标记枚举保留原有下拉绘制语义。
                 return type.IsDefined(typeof(FlagsAttribute), false)
                     ? EditorGUILayout.EnumFlagsField(hideLabel ? GUIContent.none : _cachedLabel, enumValue)
                     : EditorGUILayout.EnumPopup(hideLabel ? GUIContent.none : _cachedLabel, enumValue);
@@ -1240,7 +1310,9 @@ namespace Nodin.Editor
                     if (!_inlineDrawerCache.TryGetValue(fieldKey, out var inlineDrawer)
                         || inlineDrawer.Target != value)
                     {
-                        inlineDrawer = new NodinDrawer(value, _undoTarget);
+                        // 将调用方的默认展开方式传入子对象，保留其中嵌套列表的手动折叠记录。
+                        inlineDrawer = new NodinDrawer(value, _undoTarget,
+                            expandListsByDefault: _expandListsByDefault);
                         _inlineDrawerCache[fieldKey] = inlineDrawer;
                     }
                     inlineDrawer.Draw();
@@ -1255,6 +1327,33 @@ namespace Nodin.Editor
             return value;
         }
 
+        /// <summary>在字段值区域绘制互斥按钮组，由 Unity 工具栏显示并维护当前选中项。</summary>
+        /// <param name="controlRect">当前字段占用的完整单行区域。</param>
+        /// <param name="label">字段标签及说明，序列化路径可包含 Prefab 覆盖显示信息。</param>
+        /// <param name="selectedIndex">当前选中项索引；没有有效值或存在混合值时使用未选中索引。</param>
+        /// <param name="optionLabels">与调用方索引顺序一致的枚举按钮文本。</param>
+        /// <param name="hideLabel">是否沿用字段的隐藏标签设置。</param>
+        /// <returns>用户选择后的选项索引，不在此方法中修改业务对象或序列化属性。</returns>
+        private static int DrawEnumToggleButtons(Rect controlRect, GUIContent label, int selectedIndex,
+            string[] optionLabels, bool hideLabel)
+        {
+            // 1. 沿用原字段标签宽度和列表缩进，将按钮限定在字段值区域内。
+            Rect buttonsRect = hideLabel
+                ? EditorGUI.IndentedRect(controlRect)
+                : EditorGUI.PrefixLabel(controlRect, label);
+
+            // 2. 工具栏天然保持普通枚举单选，点击已选中项不会清空选择；只读状态沿用外层 GUI.enabled。
+            return GUI.Toolbar(buttonsRect, selectedIndex, optionLabels, EditorStyles.miniButton);
+        }
+
+        /// <summary>绘制列表、复杂条目及分页，默认展开设置只用于尚无用户折叠记录的内容。</summary>
+        /// <param name="label">当前列表的显示标签。</param>
+        /// <param name="value">待编辑的列表或数组。</param>
+        /// <param name="type">列表或数组的实际字段类型。</param>
+        /// <param name="hideLabel">是否沿用字段的隐藏标签设置。</param>
+        /// <param name="settings">当前字段的列表操作与分页配置。</param>
+        /// <param name="dropZones">当前列表可用的拖放区域配置。</param>
+        /// <returns>编辑后的列表或数组值，继续由原字段写回流程提交。</returns>
         private object DrawListField(
             string label,
             object value,
@@ -1288,7 +1387,8 @@ namespace Nodin.Editor
 
             // ── 折叠头部（复用分组标题样式）──
             string foldKey = $"__list_{label}_{type.FullName}";
-            bool expanded = GetFoldoutState(foldKey, list.Count == 0);
+            // 1. 明确启用时默认展开；保存过的手动选择仍由原折叠状态读取流程优先处理。
+            bool expanded = GetFoldoutState(foldKey, _expandListsByDefault || list.Count == 0);
 
             // ReadOnly 应只禁止数据编辑，折叠状态仍应可操作。
             // DrawField 会在 ReadOnly 字段外层禁用 GUI，因此这里临时恢复交互。
@@ -1466,12 +1566,12 @@ namespace Nodin.Editor
                 EditorGUI.BeginChangeCheck();
 
                 // 可序列化复杂元素内容通常很长（例如单条对话数据），为每个元素提供独立折叠。
-                // 默认收起，基础类型和 Unity Object 列表仍保持原有紧凑绘制。
+                // 未启用默认展开时继续默认收起；基础类型和 Unity Object 列表保留紧凑绘制。
                 bool itemExpanded = true;
                 if (inlineItems && itemValue != null)
                 {
                     string itemFoldKey = $"__list_item_{foldKey}_{i}";
-                    itemExpanded = GetFoldoutState(itemFoldKey, false);
+                    itemExpanded = GetFoldoutState(itemFoldKey, _expandListsByDefault);
 
                     bool previousItemGuiEnabled = GUI.enabled;
                     GUI.enabled = true;
@@ -1569,7 +1669,9 @@ namespace Nodin.Editor
                     if (!_inlineDrawerCache.TryGetValue(drawerKey, out var inlineDrawer)
                         || inlineDrawer.Target != itemValue)
                     {
-                        inlineDrawer = new NodinDrawer(itemValue, _undoTarget);
+                        // 2. 同步嵌套列表的默认展开方式，不重建数据或覆盖手动折叠状态。
+                        inlineDrawer = new NodinDrawer(itemValue, _undoTarget,
+                            expandListsByDefault: _expandListsByDefault);
                         _inlineDrawerCache[drawerKey] = inlineDrawer;
                     }
                     inlineDrawer.Draw();
@@ -1939,6 +2041,12 @@ namespace Nodin.Editor
 
         // ── Dictionary 绘制 ───────────────────────────────
 
+        /// <summary>沿用既有字典绘制和折叠方式，并向条目内部列表传递调用方的默认展开设置。</summary>
+        /// <param name="label">当前字典字段的显示标签。</param>
+        /// <param name="value">待编辑的已有字典，空值沿用原有跳过行为。</param>
+        /// <param name="type">字典字段的实际声明类型。</param>
+        /// <param name="hideLabel">是否沿用字段的隐藏标签设置。</param>
+        /// <param name="settings">当前字段的字典标签与分页配置。</param>
         private void DrawDictField(string label, object value, Type type, bool hideLabel, DictionaryDrawerSettingsAttribute settings)
         {
             if (value == null) return;
@@ -2100,7 +2208,9 @@ namespace Nodin.Editor
                     if (!_inlineDrawerCache.TryGetValue(drawerKey, out var inlineDrawer)
                         || inlineDrawer.Target != entryVal)
                     {
-                        inlineDrawer = new NodinDrawer(entryVal, _undoTarget);
+                        // 字典条目本身沿用原状态，仅向内部列表传递调用方的默认展开方式。
+                        inlineDrawer = new NodinDrawer(entryVal, _undoTarget,
+                            expandListsByDefault: _expandListsByDefault);
                         _inlineDrawerCache[drawerKey] = inlineDrawer;
                     }
                     inlineDrawer.Draw();
@@ -2496,6 +2606,7 @@ namespace Nodin.Editor
             }
         }
 
+        /// <summary>缓存字段或属性的 Inspector 标记、回调和绘制选项，供序列化与反射两条路径共用。</summary>
         private class FieldMeta
         {
             public FieldInfo Field;
@@ -2506,6 +2617,10 @@ namespace Nodin.Editor
             public string TopGroupName;
             public LabelTextAttribute LabelText;
             public HideLabelAttribute HideLabel;
+            // 普通枚举按钮标记及对应选项只在元数据生命周期内缓存，不改变字段的序列化值。
+            public EnumToggleButtonsAttribute EnumToggleButtons;
+            public Array EnumButtonValues;
+            public string[] EnumButtonLabels;
             public ShowIfAttribute ShowIf;
             public HideIfAttribute HideIf;
             public EnableIfAttribute EnableIf;
@@ -2539,6 +2654,8 @@ namespace Nodin.Editor
             private string[] _cachedOptions;
             private bool _optionsResolved;
 
+            /// <summary>从成员显式声明的 Attribute 构建绘制元数据，不调用目标对象的业务方法。</summary>
+            /// <param name="member">当前需要读取 Inspector 标记的字段或属性。</param>
             private void BuildFromMember(MemberInfo member)
             {
                 FoldoutGroup = member.GetCustomAttribute<FoldoutGroupAttribute>();
@@ -2570,6 +2687,8 @@ namespace Nodin.Editor
 
                 LabelText = member.GetCustomAttribute<LabelTextAttribute>();
                 HideLabel = member.GetCustomAttribute<HideLabelAttribute>();
+                // 1. 单独记录按钮标记，使顶层字段与嵌套列表元素都能进入同一套按钮绘制。
+                EnumToggleButtons = member.GetCustomAttribute<EnumToggleButtonsAttribute>();
                 Label = LabelText != null ? LabelText.Text : ObjectNames.NicifyVariableName(member.Name);
 
                 ShowIf = member.GetCustomAttribute<ShowIfAttribute>();
